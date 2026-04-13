@@ -1,0 +1,94 @@
+name: Build Godot and deploy to itch.io
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  GODOT_VERSION: 4.6.2
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment: "itch autopush"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows Desktop
+            itch_channel: windows
+            export_path: build/Windows/game.exe
+          # - platform: Linux/X11
+          #   itch_channel: linux
+          #   export_path: build/Linux/game.x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: true
+
+      - name: Cache Godot imports
+        uses: actions/cache@v4
+        with:
+          path: .godot/imported
+          key: godot-imports-${{ matrix.platform }}-${{ hashFiles('**/*.tscn', '**/*.tres', 'project.godot') }}
+          restore-keys: |
+            godot-imports-${{ matrix.platform }}-
+            godot-imports-
+
+      - name: Generate version
+        id: version
+        run: |
+          VERSION="$(date +'%Y.%m.%d')-${GITHUB_SHA::7}"
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Building version: $VERSION"
+
+      - name: Install Godot and export templates
+        run: |
+          wget -q https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}-stable/Godot_v${{ env.GODOT_VERSION }}-stable_linux.x86_64.zip
+          wget -q https://github.com/godotengine/godot/releases/download/${{ env.GODOT_VERSION }}-stable/Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz
+          unzip -q Godot_v${{ env.GODOT_VERSION }}-stable_linux.x86_64.zip
+          mv Godot_v${{ env.GODOT_VERSION }}-stable_linux.x86_64 /usr/local/bin/godot
+          chmod +x /usr/local/bin/godot
+          mkdir -p ~/.local/share/godot/export_templates/${{ env.GODOT_VERSION }}.stable
+          unzip -q Godot_v${{ env.GODOT_VERSION }}-stable_export_templates.tpz
+          mv templates/* ~/.local/share/godot/export_templates/${{ env.GODOT_VERSION }}.stable/
+
+      - name: Build Godot project
+        run: |
+          mkdir -p $(dirname "$GITHUB_WORKSPACE/${{ matrix.export_path }}")
+          godot --headless --verbose --export-release "${{ matrix.platform }}" "$GITHUB_WORKSPACE/${{ matrix.export_path }}"
+          if [ ! -f "$GITHUB_WORKSPACE/${{ matrix.export_path }}" ]; then
+            echo "::error::Export file not found at ${{ matrix.export_path }}"
+            ls -la build/ || echo "build/ directory does not exist"
+            exit 1
+          fi
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Build-${{ matrix.platform }}
+          path: build/${{ matrix.itch_channel }}
+          retention-days: 7
+
+      - name: Setup butler
+        if: success()
+        uses: remarkablegames/setup-butler@v1
+
+      - name: Push to itch.io
+        if: success()
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+        run: |
+          butler push $(dirname "$GITHUB_WORKSPACE/${{ matrix.export_path }}") ${{ secrets.ITCH_USERNAME }}/${{ secrets.ITCH_GAME }}:${{ matrix.itch_channel }} --userversion ${{ steps.version.outputs.version }}
+
+      - name: Log build failure
+        if: failure()
+        run: |
+          echo "::error::Build failed for platform ${{ matrix.platform }}"
+          echo "::error::Check the logs above for details"
+          echo "Version attempted: ${{ steps.version.outputs.version }}"
